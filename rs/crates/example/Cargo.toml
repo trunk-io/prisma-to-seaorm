@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 sea-orm = { workspace = true, features = ["postgres-array", "macros"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [build-dependencies]
 prisma-to-sea-orm-codegen = { workspace = true }

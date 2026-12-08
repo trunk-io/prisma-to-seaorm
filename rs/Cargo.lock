@@ -433,6 +433,8 @@ version = "0.1.0"
 dependencies = [
  "prisma-to-sea-orm-codegen",
  "sea-orm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

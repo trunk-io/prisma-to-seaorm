@@ -5,6 +5,7 @@ use quote::{format_ident, quote};
 use std::hash::{Hash, Hasher};
 use syn::{punctuated::Punctuated, token::Comma};
 
+use crate::CodegenOptions;
 use crate::prisma_dmmf::*;
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,7 @@ pub fn collect_non_unique_indexes(model: &Model, indexes: &[&Index]) -> IndexSet
 fn generate_index_enum<T>(
     items: &IndexSet<T>,
     model: &Model,
+    options: &CodegenOptions,
     enum_name: &str,
     variant_suffix: &str,
     get_name: impl Fn(&T) -> &str,
@@ -155,7 +157,7 @@ where
                         .iter()
                         .find(|f| f.name == *field_name)
                         .map(|field| {
-                            all_payload_fields_are_copy &= field_is_copy(field);
+                            all_payload_fields_are_copy &= field_is_copy(field, options);
                             let field_ident = format_ident!(
                                 "{}",
                                 escape_rust_keyword(field.name.to_snake_case())
@@ -199,10 +201,12 @@ where
 fn generate_unique_constraint_enum(
     unique_constraints: &IndexSet<UniqueConstraint>,
     model: &Model,
+    options: &CodegenOptions,
 ) -> TokenStream {
     generate_index_enum(
         unique_constraints,
         model,
+        options,
         "UniqueConstraint",
         "Constraint",
         |constraint| &constraint.name,
@@ -213,10 +217,12 @@ fn generate_unique_constraint_enum(
 fn generate_non_unique_index_enum(
     non_unique_indexes: &IndexSet<NonUniqueIndex>,
     model: &Model,
+    options: &CodegenOptions,
 ) -> TokenStream {
     generate_index_enum(
         non_unique_indexes,
         model,
+        options,
         "NonUniqueIndex",
         "Index",
         |index| &index.name,
@@ -229,6 +235,7 @@ fn generate_index_match_arm(
     variant_name: &Ident,
     variant_prefix: &str,
     model: &Model,
+    options: &CodegenOptions,
 ) -> TokenStream {
     let field_patterns: Vec<_> = fields
         .iter()
@@ -268,7 +275,11 @@ fn generate_index_match_arm(
                         (FieldType::ModelName(_), _, true)
                             if matches!(field.kind, FieldKind::Enum) =>
                         {
-                            quote! { #field_ident.clone() }
+                            if options.enum_value_traits {
+                                quote! { #field_ident }
+                            } else {
+                                quote! { #field_ident.clone() }
+                            }
                         }
                         (FieldType::ModelName(_), _, false)
                             if matches!(field.kind, FieldKind::Enum) =>
@@ -314,6 +325,7 @@ fn generate_entity_ext_trait(
     unique_constraints: &IndexSet<UniqueConstraint>,
     non_unique_indexes: &IndexSet<NonUniqueIndex>,
     model: &Model,
+    options: &CodegenOptions,
 ) -> TokenStream {
     if unique_constraints.is_empty() && non_unique_indexes.is_empty() {
         return quote! {};
@@ -323,7 +335,13 @@ fn generate_entity_ext_trait(
         .iter()
         .map(|constraint| {
             let variant_name = format_ident!("{}Constraint", constraint.name.to_upper_camel_case());
-            generate_index_match_arm(&constraint.fields, &variant_name, "UniqueConstraint", model)
+            generate_index_match_arm(
+                &constraint.fields,
+                &variant_name,
+                "UniqueConstraint",
+                model,
+                options,
+            )
         })
         .collect::<Vec<_>>();
 
@@ -331,7 +349,13 @@ fn generate_entity_ext_trait(
         .iter()
         .map(|index| {
             let variant_name = format_ident!("{}Index", index.name.to_upper_camel_case());
-            generate_index_match_arm(&index.fields, &variant_name, "NonUniqueIndex", model)
+            generate_index_match_arm(
+                &index.fields,
+                &variant_name,
+                "NonUniqueIndex",
+                model,
+                options,
+            )
         })
         .collect::<Vec<_>>();
 
@@ -376,6 +400,7 @@ fn generate_entity_ext_trait(
 fn prisma_enum(
     prisma_dmmf_datamodel_enum: &DatamodelEnum,
     schema_name: impl AsRef<str>,
+    options: &CodegenOptions,
 ) -> TokenStream {
     if schema_name.as_ref().is_empty() {
         panic!("Schema name is empty");
@@ -404,16 +429,97 @@ fn prisma_enum(
       safe_enum_variant_name(v, format!("Warning: item '{v}' in the enumeration '{enum_name}' cannot be converted into a valid Rust enum member name. It will be converted to its corresponding UTF-8 encoding. You can modify it later as needed."))
   });
 
+    let variants = variants.collect::<Vec<_>>();
+    let db_enum_name = prisma_dmmf_datamodel_enum
+        .db_name
+        .as_ref()
+        .unwrap_or(&prisma_dmmf_datamodel_enum.name);
+
+    let value_derives = if options.enum_value_traits {
+        quote! { Copy, PartialOrd, Ord, Hash, }
+    } else {
+        quote! {}
+    };
+    let (serde_derives, serde_renames) = if options.enum_serde {
+        (
+            quote! { serde::Serialize, serde::Deserialize, },
+            values
+                .iter()
+                .map(|value| quote! { #[serde(rename = #value)] })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        (quote! {}, values.iter().map(|_| quote! {}).collect())
+    };
+    let value_impls = if options.enum_value_traits {
+        quote! {
+            impl #enum_iden {
+                /// The value's name in the database.
+                #[allow(clippy::trivially_copy_pass_by_ref)]
+                pub const fn as_str(&self) -> &'static str {
+                    match self {
+                        #( Self::#variants => #values, )*
+                    }
+                }
+            }
+
+            impl ::std::fmt::Display for #enum_iden {
+                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+
+            impl ::std::str::FromStr for #enum_iden {
+                type Err = UnknownEnumValue;
+
+                fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
+                    match value {
+                        #( #values => Ok(Self::#variants), )*
+                        _ => Err(UnknownEnumValue {
+                            enum_name: #db_enum_name,
+                            value: value.to_owned(),
+                        }),
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     quote! {
       #enum_doc
-      #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+      #[derive(Debug, Clone, #value_derives PartialEq, Eq, #serde_derives EnumIter, DeriveActiveEnum)]
       #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = #enum_name)]
       pub enum #enum_iden {
           #(
               #[sea_orm(string_value = #values)]
+              #serde_renames
               #variants,
           )*
       }
+
+      #value_impls
+    }
+}
+
+/// The `FromStr` error of every enum, when [`CodegenOptions::enum_value_traits`] is set.
+fn unknown_enum_value() -> TokenStream {
+    quote! {
+        /// A name that is not a value of the database enum `enum_name`.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct UnknownEnumValue {
+            pub enum_name: &'static str,
+            pub value: String,
+        }
+
+        impl ::std::fmt::Display for UnknownEnumValue {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                write!(f, "{:?} is not a value of {}", self.value, self.enum_name)
+            }
+        }
+
+        impl ::std::error::Error for UnknownEnumValue {}
     }
 }
 
@@ -456,6 +562,7 @@ fn prisma_model(
     schema_name: impl AsRef<str>,
     prisma_dmmf_model: &Model,
     prisma_dmmf_indexes: &[Index],
+    options: &CodegenOptions,
 ) -> ModelCodegen {
     let prisma_dmmf_indexes_for_model = prisma_dmmf_indexes
         .iter()
@@ -469,13 +576,17 @@ fn prisma_model(
         collect_non_unique_indexes(prisma_dmmf_model, &prisma_dmmf_indexes_for_model);
 
     let unique_constraint_enum =
-        generate_unique_constraint_enum(&unique_constraints, prisma_dmmf_model);
+        generate_unique_constraint_enum(&unique_constraints, prisma_dmmf_model, options);
 
     let non_unique_index_enum =
-        generate_non_unique_index_enum(&non_unique_indexes, prisma_dmmf_model);
+        generate_non_unique_index_enum(&non_unique_indexes, prisma_dmmf_model, options);
 
-    let entity_ext_trait =
-        generate_entity_ext_trait(&unique_constraints, &non_unique_indexes, prisma_dmmf_model);
+    let entity_ext_trait = generate_entity_ext_trait(
+        &unique_constraints,
+        &non_unique_indexes,
+        prisma_dmmf_model,
+        options,
+    );
 
     let table_name = prisma_table_name(prisma_dmmf_model);
     let model_doc = prisma_dmmf_model
@@ -756,9 +867,12 @@ fn prisma_field_type(prisma_dmmf_field: &Field) -> TokenStream {
     rust_type
 }
 
-fn field_is_copy(field: &Field) -> bool {
+fn field_is_copy(field: &Field, options: &CodegenOptions) -> bool {
     if field.is_list {
         return false;
+    }
+    if matches!(field.kind, FieldKind::Enum) {
+        return options.enum_value_traits;
     }
 
     match (&field.r#type, &field.native_type) {
@@ -978,13 +1092,14 @@ pub fn module(
     prisma_dmmf_datamodel: &Datamodel,
     module_name: impl AsRef<str>,
     schema_name: impl AsRef<str>,
+    options: &CodegenOptions,
 ) -> TokenStream {
     let module_ident = format_ident!("{}", module_name.as_ref());
     let prelude_ts = prelude(&prisma_dmmf_datamodel.models);
     let enums = prisma_dmmf_datamodel
         .enums
         .iter()
-        .map(|e| prisma_enum(e, schema_name.as_ref()))
+        .map(|e| prisma_enum(e, schema_name.as_ref(), options))
         .collect::<Vec<_>>();
     let module_names = prisma_dmmf_datamodel
         .models
@@ -996,8 +1111,12 @@ pub fn module(
         .iter()
         .zip(module_names)
         .map(|(m, module_name)| {
-            let model_codegen =
-                prisma_model(schema_name.as_ref(), m, &prisma_dmmf_datamodel.indexes);
+            let model_codegen = prisma_model(
+                schema_name.as_ref(),
+                m,
+                &prisma_dmmf_datamodel.indexes,
+                options,
+            );
             let model_entity_relations: ModelEntityRelations = prisma_model_relations(m);
 
             let ModelCodegen {
@@ -1043,6 +1162,13 @@ pub fn module(
         })
         .collect();
 
+    let unknown_enum_value = if options.enum_value_traits && !prisma_dmmf_datamodel.enums.is_empty()
+    {
+        unknown_enum_value()
+    } else {
+        quote! {}
+    };
+
     quote! {
       mod #module_ident {
         #![allow(unused)]
@@ -1057,6 +1183,8 @@ pub fn module(
           #![allow(unused)]
 
           use sea_orm::entity::prelude::*;
+
+          #unknown_enum_value
 
           #(#enums)*
         }
@@ -1108,7 +1236,11 @@ mod tests {
     }
 
     fn render_module(datamodel: &Datamodel) -> String {
-        let tokens = module(datamodel, "example", "public");
+        render_module_with(datamodel, &CodegenOptions::default())
+    }
+
+    fn render_module_with(datamodel: &Datamodel, options: &CodegenOptions) -> String {
+        let tokens = module(datamodel, "example", "public", options);
         let item: syn::Item = syn::parse2(tokens).unwrap();
         let file = syn::File {
             shebang: None,
@@ -1182,5 +1314,112 @@ mod tests {
         assert!(!rendered.contains(
             "#[derive(Debug, Clone, Copy, PartialEq)]\n        pub enum UniqueConstraint"
         ));
+    }
+
+    /// A `jobs` table whose `state` enum is the one field of a non-unique index.
+    fn job_with_an_indexed_enum() -> Datamodel {
+        let mut state = scalar_field("state", FieldType::ModelName("JobState".to_owned()));
+        state.kind = FieldKind::Enum;
+        Datamodel {
+            models: vec![Model {
+                name: "Job".to_owned(),
+                db_name: Some("jobs".to_owned()),
+                schema: None,
+                fields: vec![id_field("id"), state],
+                unique_fields: vec![],
+                unique_indexes: vec![],
+                documentation: None,
+                primary_key: None,
+                is_generated: Some(false),
+            }],
+            enums: vec![DatamodelEnum {
+                name: "JobState".to_owned(),
+                values: ["queued", "running"]
+                    .map(|name| EnumValue {
+                        name: name.to_owned(),
+                        db_name: None,
+                    })
+                    .to_vec(),
+                db_name: Some("job_state".to_owned()),
+                documentation: None,
+            }],
+            types: vec![],
+            indexes: vec![Index {
+                model: "Job".to_owned(),
+                r#type: IndexType::Normal,
+                is_defined_on_field: false,
+                name: Some("idx_jobs_state".to_owned()),
+                db_name: None,
+                algorithm: None,
+                clustered: None,
+                fields: vec![IndexField {
+                    name: "state".to_owned(),
+                    sort_order: None,
+                    length: None,
+                    operator_class: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn the_default_options_keep_an_enum_as_before() {
+        let rendered = render_module(&job_with_an_indexed_enum());
+
+        assert!(
+            rendered.contains("#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]")
+        );
+        assert!(rendered.contains("Column::State.eq(state.clone())"));
+        assert!(
+            rendered
+                .contains("#[derive(Debug, Clone, PartialEq)]\n        pub enum NonUniqueIndex")
+        );
+        assert!(!rendered.contains("UnknownEnumValue"));
+        assert!(!rendered.contains("serde"));
+    }
+
+    #[test]
+    fn enum_value_traits_make_an_enum_a_copy_value_with_its_database_names() {
+        let rendered = render_module_with(
+            &job_with_an_indexed_enum(),
+            &CodegenOptions {
+                enum_value_traits: true,
+                enum_serde: false,
+            },
+        );
+
+        assert!(rendered.contains("Copy,"));
+        assert!(rendered.contains("Ord,"));
+        assert!(rendered.contains("Hash,"));
+        assert!(rendered.contains("pub struct UnknownEnumValue"));
+        assert!(rendered.contains("pub const fn as_str(&self) -> &'static str"));
+        assert!(rendered.contains("impl ::std::str::FromStr for JobState"));
+        assert!(rendered.contains(r#"enum_name: "job_state""#));
+        // The index takes a Copy enum by value, so its enum is Copy too.
+        assert!(rendered.contains("Column::State.eq(state)"));
+        assert!(!rendered.contains("state.clone()"));
+        assert!(
+            rendered.contains(
+                "#[derive(Debug, Clone, Copy, PartialEq)]\n        pub enum NonUniqueIndex"
+            )
+        );
+        assert!(!rendered.contains("serde"));
+    }
+
+    #[test]
+    fn enum_serde_renames_each_value_to_its_database_name() {
+        let rendered = render_module_with(
+            &job_with_an_indexed_enum(),
+            &CodegenOptions {
+                enum_value_traits: false,
+                enum_serde: true,
+            },
+        );
+
+        assert!(rendered.contains("serde::Serialize"));
+        assert!(rendered.contains("serde::Deserialize"));
+        assert!(rendered.contains(r#"#[serde(rename = "queued")]"#));
+        assert!(rendered.contains(r#"#[serde(rename = "running")]"#));
+        assert!(!rendered.contains("UnknownEnumValue"));
     }
 }
