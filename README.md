@@ -214,16 +214,18 @@ pub mod my_db {
 
 ### Options
 
-`prisma_to_sea_orm_codegen_with_options` takes a `CodegenOptions`. Its default generates exactly
-what `prisma_to_sea_orm_codegen` does.
+`prisma_to_sea_orm_codegen_with_options` takes a `CodegenOptions`. Its default
+generates exactly what `prisma_to_sea_orm_codegen` does.
 
-- **`enum_value_traits`** makes each Prisma enum a value type: it derives `Copy`, `PartialOrd`,
-  `Ord` and `Hash`, and gets `as_str()`, `Display` and `FromStr` by its database name (`FromStr`
-  answers the generated `UnknownEnumValue` for any other name). Index helpers then take an enum
-  field by value rather than cloning it. Use it so the generated enum can be your code's type for
-  that database enum, rather than a hand-written copy of it.
-- **`enum_serde`** derives serde `Serialize` and `Deserialize` on each Prisma enum, renaming each
-  value to its database name. The crate that includes the code needs `serde` with `derive`.
+- **`enum_value_traits`** makes each Prisma enum a value type: it derives
+  `Copy`, `PartialOrd`, `Ord` and `Hash`, and gets `as_str()`, `Display` and
+  `FromStr` by its database name (`FromStr` answers the generated
+  `UnknownEnumValue` for any other name). Index helpers then take an enum field
+  by value rather than cloning it. Use it so the generated enum can be your
+  code's type for that database enum, rather than a hand-written copy of it.
+- **`enum_serde`** derives serde `Serialize` and `Deserialize` on each Prisma
+  enum, renaming each value to its database name. The crate that includes the
+  code needs `serde` with `derive`.
 
 ```rust
 use prisma_to_sea_orm_codegen::{CodegenOptions, prisma_to_sea_orm_codegen_with_options};
